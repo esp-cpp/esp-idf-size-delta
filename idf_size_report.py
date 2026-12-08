@@ -133,13 +133,52 @@ def _parse_size_totals_and_used(data):
     return result
 
 
+SUMMARY_KEYS = ('flash', 'dram', 'iram', 'ram')
+SUMMARY_TOTAL_KEYS = ('flash_total', 'dram_total', 'iram_total')
+
+
+def normalize_summary(data):
+    """Return a summary (this script's output) with integer values only.
+
+    A summary read back from a stored artifact or release asset is not trusted:
+    every value must be a non-negative integer and FLASH must be non-zero (a
+    zero FLASH is what a failed size step writes). Returns None if it is not
+    a valid summary. Keys other than the known ones are dropped.
+    """
+    if not isinstance(data, dict):
+        return None
+    out = {}
+    for k in SUMMARY_KEYS + SUMMARY_TOTAL_KEYS:
+        v = data.get(k, 0 if k in SUMMARY_TOTAL_KEYS else None)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return None
+        out[k] = v
+    if out['flash'] <= 0:
+        return None
+    return out
+
+
 def main():
     p = argparse.ArgumentParser(description='Collect ESP-IDF app size metrics')
     p.add_argument('--in-file', default='idf_size.json', help='Path to read JSON input (from idf.py --format json/json2)')
     p.add_argument('--out-file', default='size.json', help='Path to write JSON output')
     p.add_argument('--flash-total-override', type=int, default=0,
                    help='Override total FLASH bytes for percentage (optional)')
+    p.add_argument('--normalize', action='store_true',
+                   help='Read a summary this script wrote earlier (not idf.py output), check it and '
+                        'write it back with integer values only; exit 1 if it is not valid')
     args = p.parse_args()
+
+    if args.normalize:
+        try:
+            summary = normalize_summary(json.loads(Path(args.in_file).read_text()))
+        except Exception:
+            summary = None
+        if summary is None:
+            print(f'{args.in_file}: not a valid size summary', file=sys.stderr)
+            return 1
+        Path(args.out_file).write_text(json.dumps(summary))
+        return 0
 
     result = {'flash': 0, 'dram': 0, 'iram': 0, 'ram': 0}
 

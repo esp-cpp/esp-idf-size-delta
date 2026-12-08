@@ -17,9 +17,9 @@ inputs:
     description: 'ESP-IDF target (defaults to IDF_TARGET env var or "esp32")'
     required: false
   idf_component_manager:
-    description: 'Set IDF_COMPONENT_MANAGER ("0" to disable)'
+    description: 'IDF_COMPONENT_MANAGER for the builds this action runs ("0" to disable)'
     required: false
-    default: '0'
+    default: '1'
   head_name:
     description: 'Name of the head app (for reporting, defaults to "PR")'
     required: false
@@ -29,7 +29,7 @@ inputs:
     required: false
     default: 'Base'
   base_ref:
-    description: 'Git ref/sha to use as base for delta (defaults to PR base sha)'
+    description: 'Git ref/sha to use as base for delta (optional - auto-detected for PRs and releases, or omit for size-only report)'
     required: false
   post_comment:
     description: 'Whether to post a PR comment (true/false)'
@@ -47,6 +47,30 @@ inputs:
     description: 'Token to use for checkout actions (defaults to GITHUB_TOKEN)'
     required: false
     default: ''
+  head_size_json:
+    description: >-
+      Path, relative to the workspace, to the output of
+      `idf.py size --format json2 --output-file <path>` from the caller's own build of
+      this commit. When set, the action does not check out or build the head again.
+    required: false
+    default: ''
+  record:
+    description: >-
+      Save this commit's sizes ("true"/"false") so later runs can use them as their
+      base: an artifact, and on a published release also a release asset. Use it in
+      the workflow that builds the default branch and releases.
+    required: false
+    default: 'false'
+  record_retention_days:
+    description: 'Retention of the recorded artifact, in days (0 = the repository setting)'
+    required: false
+    default: '90'
+  base_lookup:
+    description: >-
+      Look for sizes recorded for the base before building it ("true"/"false").
+      Needs the actions: read permission; when nothing is found the base is built.
+    required: false
+    default: 'true'
 
 outputs:
   markdown:
@@ -62,7 +86,33 @@ runs:
       with:
         python-version: '3.13'
 
+    - name: Names
+      id: names
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.app_name }}
+        INPUT_TARGET: ${{ inputs.idf_target }}
+      run: |
+        target="${INPUT_TARGET:-${IDF_TARGET:-esp32}}"
+        slug=$(printf '%s' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//')
+        echo "artifact=esp-idf-size-${slug}-${target}" >> "$GITHUB_OUTPUT"
+        echo "asset=esp-idf-size-${slug}-${target}.json" >> "$GITHUB_OUTPUT"
+
+    - name: Process size (HEAD, from the caller's build)
+      if: ${{ inputs.head_size_json != '' }}
+      shell: bash
+      env:
+        HEAD_SIZE_JSON: ${{ inputs.head_size_json }}
+      run: |
+        in="$GITHUB_WORKSPACE/$HEAD_SIZE_JSON"
+        if [ ! -f "$in" ]; then
+          echo "::error::head_size_json: $HEAD_SIZE_JSON does not exist. Add 'idf.py size --format json2 --output-file <path>' to the build command."
+          exit 1
+        fi
+        python ${{ github.action_path }}/idf_size_report.py --in-file "$in" --out-file head_size.json --flash-total-override "${{ inputs.flash_total_override }}"
+
     - name: Checkout HEAD
+      if: ${{ inputs.head_size_json == '' }}
       uses: actions/checkout@v5
       with:
         submodules: 'recursive'
@@ -71,22 +121,25 @@ runs:
         fetch-depth: 0
 
     - name: Build (HEAD)
+      if: ${{ inputs.head_size_json == '' }}
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ inputs.idf_version }}
         target: ${{ inputs.idf_target }}
         path: head/${{ inputs.app_path }}
         command: |
-          set IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
+          export IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
           idf.py size --format json2 --output-file idf_size.json
 
     - name: Process size (HEAD)
+      if: ${{ inputs.head_size_json == '' }}
       shell: bash
       run:
         python ${{ github.action_path }}/idf_size_report.py --in-file head/${{ inputs.app_path }}/idf_size.json --out-file head_size.json --flash-total-override "${{ inputs.flash_total_override }}" || echo '{"flash":0,"dram":0,"iram":0,"ram":0}' > head_size.json
 
     # delete the head directory
     - name: Clean up head directory
+      if: ${{ inputs.head_size_json == '' }}
       shell: bash
       run: |
         sudo chown -R $USER:$USER head
@@ -99,6 +152,7 @@ runs:
         base_ref="${{ inputs.base_ref }}"
         base_name="${{ inputs.base_name }}"
         head_name="${{ inputs.head_name }}"
+        base_tag=""
         
         # If no base_ref provided, try to determine it automatically
         if [ -z "$base_ref" ]; then
@@ -129,6 +183,7 @@ runs:
             
             if [ -n "$prev_tag" ]; then
               base_ref="$prev_tag"
+              base_tag="$prev_tag"
               # Auto-set base_name to the tag if not already specified
               if [ "$base_name" = "Base" ]; then
                 base_name="$prev_tag"
@@ -143,6 +198,7 @@ runs:
         echo "base_ref=$base_ref" >> $GITHUB_OUTPUT
         echo "base_name=$base_name" >> $GITHUB_OUTPUT
         echo "head_name=$head_name" >> $GITHUB_OUTPUT
+        echo "base_tag=$base_tag" >> $GITHUB_OUTPUT
         if [ -n "$base_ref" ]; then
           echo "has_base_ref=true" >> $GITHUB_OUTPUT
           echo "Using base_ref: $base_ref (base_name: $base_name)"
@@ -152,8 +208,27 @@ runs:
         fi
         echo "Using head_name: $head_name"
 
+    - name: Look up recorded sizes (BASE)
+      id: lookup
+      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' && inputs.base_lookup == 'true' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        BASE_REF: ${{ steps.determine_base_ref.outputs.base_ref }}
+        BASE_TAG: ${{ steps.determine_base_ref.outputs.base_tag }}
+        ARTIFACT: ${{ steps.names.outputs.artifact }}
+        ASSET: ${{ steps.names.outputs.asset }}
+      run: |
+        if out=$(bash ${{ github.action_path }}/find_base_size.sh "$GITHUB_REPOSITORY" "$BASE_REF" "$BASE_TAG" "$ARTIFACT" "$ASSET" base_size.json); then
+          echo "found=true" >> "$GITHUB_OUTPUT"
+          echo "$out" >> "$GITHUB_OUTPUT"
+        else
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          echo "No recorded sizes for the base; building it."
+        fi
+
     - name: Checkout BASE
-      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' }}
+      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' && steps.lookup.outputs.found != 'true' }}
       uses: actions/checkout@v5
       with:
         ref: ${{ steps.determine_base_ref.outputs.base_ref }}
@@ -163,18 +238,18 @@ runs:
         fetch-depth: 0
 
     - name: Build (BASE)
-      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' }}
+      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' && steps.lookup.outputs.found != 'true' }}
       uses: espressif/esp-idf-ci-action@v1
       with:
         esp_idf_version: ${{ inputs.idf_version }}
         target: ${{ inputs.idf_target }}
         path: base/${{ inputs.app_path }}
         command: |
-          set IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
+          export IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
           idf.py size --format json2 --output-file idf_size.json
 
     - name: Process size (BASE)
-      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' }}
+      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' && steps.lookup.outputs.found != 'true' }}
       shell: bash
       run:
         python ${{ github.action_path }}/idf_size_report.py --in-file base/${{ inputs.app_path }}/idf_size.json --out-file base_size.json --flash-total-override "${{ inputs.flash_total_override }}" || echo '{"flash":0,"dram":0,"iram":0,"ram":0}' > base_size.json
@@ -187,53 +262,109 @@ runs:
 
     # delete the base directory
     - name: Clean up base directory
-      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' }}
+      if: ${{ steps.determine_base_ref.outputs.has_base_ref == 'true' && steps.lookup.outputs.found != 'true' }}
       shell: bash
       run: |
         sudo chown -R $USER:$USER base
         rm -rf base
 
+    - name: Record sizes
+      id: record
+      if: ${{ inputs.record == 'true' }}
+      shell: bash
+      env:
+        DIR: ${{ runner.temp }}/${{ steps.names.outputs.artifact }}
+      run: |
+        mkdir -p "$DIR"
+        if python ${{ github.action_path }}/idf_size_report.py --normalize --in-file head_size.json --out-file "$DIR/size.json"; then
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::The head sizes are not valid, so they were not recorded."
+        fi
+
+    - name: Upload recorded sizes
+      if: ${{ steps.record.outputs.dir != '' }}
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.names.outputs.artifact }}
+        path: ${{ steps.record.outputs.dir }}/size.json
+        retention-days: ${{ inputs.record_retention_days }}
+        overwrite: true
+
+    - name: Attach recorded sizes to the release
+      if: ${{ steps.record.outputs.dir != '' && github.event.release && github.event.action == 'published' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        DIR: ${{ steps.record.outputs.dir }}
+        ASSET: ${{ steps.names.outputs.asset }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: |
+        cp "$DIR/size.json" "$DIR/$ASSET"
+        gh release upload "$TAG" "$DIR/$ASSET" --clobber -R "$GITHUB_REPOSITORY" ||
+          echo "::warning::Could not attach $ASSET to release $TAG (does the workflow grant contents: write?)"
+
     - name: Make markdown
       id: mkdown
       shell: bash
+      env:
+        APP_NAME: ${{ inputs.app_name }}
+        BASE_NAME: ${{ steps.determine_base_ref.outputs.base_name }}
+        HEAD_NAME: ${{ steps.determine_base_ref.outputs.head_name }}
+        BASE_REF: ${{ steps.determine_base_ref.outputs.base_ref }}
+        LOOKUP_SOURCE: ${{ steps.lookup.outputs.source }}
       run: |
-        # generate markdown
+        # where the base sizes came from, for the line under the table
+        case "$LOOKUP_SOURCE" in
+          "release "*) src="Base sizes recorded with release \`${LOOKUP_SOURCE#release }\`." ;;
+          "artifact "*) sha=${LOOKUP_SOURCE#artifact }; src="Base sizes recorded by the build of \`${sha:0:7}\`." ;;
+          *) src="Base built for this report from \`${BASE_REF:0:40}\`." ;;
+        esac
+        py=${{ steps.id_python_313.outputs.python-path }}
         if [ "${{ steps.determine_base_ref.outputs.has_base_ref }}" = "true" ]; then
-          md=$(${{ steps.id_python_313.outputs.python-path }} ${{ github.action_path }}/render_markdown.py --app-name "${{ inputs.app_name }}" --base-name "${{ steps.determine_base_ref.outputs.base_name }}" --head-name "${{ steps.determine_base_ref.outputs.head_name }}" --head-json head_size.json --base-json base_size.json)
+          md=$("$py" ${{ github.action_path }}/render_markdown.py --app-name "$APP_NAME" --base-name "$BASE_NAME" --head-name "$HEAD_NAME" --head-json head_size.json --base-json base_size.json --base-source "$src")
         else
-          md=$(${{ steps.id_python_313.outputs.python-path }} ${{ github.action_path }}/render_markdown.py --app-name "${{ inputs.app_name }}" --head-name "${{ steps.determine_base_ref.outputs.head_name }}" --head-json head_size.json --no-base)
+          md=$("$py" ${{ github.action_path }}/render_markdown.py --app-name "$APP_NAME" --head-name "$HEAD_NAME" --head-json head_size.json --no-base)
         fi
         # append to summary and set output
         echo "$md" >> "$GITHUB_STEP_SUMMARY"
-        echo "markdown<<EOF" >> $GITHUB_OUTPUT
-        echo "$md" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
+        delim="EOF_$(openssl rand -hex 8)"
+        {
+          echo "markdown<<$delim"
+          echo "$md"
+          echo "$delim"
+        } >> "$GITHUB_OUTPUT"
 
+    # The markdown and the app name reach the scripts below through the
+    # environment, not pasted into the script text, so nothing in them can be
+    # run as JavaScript.
     - name: Comment on PR
       if: ${{ inputs.post_comment == 'true' && github.event_name == 'pull_request' }}
       uses: actions/github-script@v7
+      env:
+        MARKDOWN: ${{ steps.mkdown.outputs.markdown }}
+        APP_NAME: ${{ inputs.app_name }}
       with:
         github-token: ${{ inputs.github_token }}
         script: |
-          const body = `${{ steps.mkdown.outputs.markdown }}`
+          const body = process.env.MARKDOWN;
           const {owner, repo, number} = context.issue;
-          const appName = `${{ inputs.app_name }}`;
-          const commentIdentifier = `<!-- esp-idf-size-delta:${appName} -->`;
-          
-          // Get existing comments
-          const comments = await github.rest.issues.listComments({
+          const commentIdentifier = `<!-- esp-idf-size-delta:${process.env.APP_NAME} -->`;
+
+          // All comments, not only the first page, so a long thread still
+          // finds (and updates) this app's comment.
+          const comments = await github.paginate(github.rest.issues.listComments, {
             owner,
             repo,
             issue_number: number,
+            per_page: 100,
           });
-          
-          // Find existing comment with our identifier
-          const existingComment = comments.data.find(comment => 
+
+          const existingComment = comments.find(comment =>
             comment.body && comment.body.includes(commentIdentifier)
           );
-          
+
           if (existingComment) {
-            // Update existing comment
             await github.rest.issues.updateComment({
               owner,
               repo,
@@ -242,7 +373,6 @@ runs:
             });
             console.log(`Updated existing comment ${existingComment.id}`);
           } else {
-            // Create new comment
             await github.rest.issues.createComment({
               owner,
               repo,
@@ -255,10 +385,12 @@ runs:
     - name: Append to Release Notes (if Release)
       if: ${{ github.event.release && github.event.action == 'published' }}
       uses: actions/github-script@v7
+      env:
+        MARKDOWN: ${{ steps.mkdown.outputs.markdown }}
       with:
         github-token: ${{ inputs.github_token }}
         script: |
-          const addition = `${{ steps.mkdown.outputs.markdown }}`
+          const addition = process.env.MARKDOWN;
           const {owner, repo} = context.repo;
           const release_id = context.payload.release.id;
           const current = context.payload.release.body || '';
