@@ -47,6 +47,15 @@ inputs:
     description: 'Token to use for checkout actions (defaults to GITHUB_TOKEN)'
     required: false
     default: ''
+  build_command:
+    description: >-
+      Command for the builds this action runs itself (the head without
+      head_size_json, and the base when it has no recorded sizes). Pass the same
+      command as the caller's build, e.g.
+      `idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.board" build`,
+      so both sides of the delta are the same configuration.
+    required: false
+    default: 'idf.py build'
   head_size_json:
     description: >-
       Path, relative to the workspace, to the output of
@@ -128,7 +137,9 @@ runs:
         target: ${{ inputs.idf_target }}
         path: head/${{ inputs.app_path }}
         command: |
+          set -e
           export IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
+          ${{ inputs.build_command }}
           idf.py size --format json2 --output-file idf_size.json
 
     - name: Process size (HEAD)
@@ -245,7 +256,9 @@ runs:
         target: ${{ inputs.idf_target }}
         path: base/${{ inputs.app_path }}
         command: |
+          set -e
           export IDF_COMPONENT_MANAGER=${{ inputs.idf_component_manager }}
+          ${{ inputs.build_command }}
           idf.py size --format json2 --output-file idf_size.json
 
     - name: Process size (BASE)
