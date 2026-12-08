@@ -242,6 +242,12 @@ A pull request that changes the ESP-IDF version therefore shows that change's
 effect on the sizes too, and a base that does not build with the new version no
 longer stops the report.
 
+If your build uses a command other than `idf.py build` (an sdkconfig variant,
+a project built first), pass it as `build_command` too, so that a base the
+action has to build is the same configuration as your head. Record and report
+one configuration per `app_name` and target: they name the recorded sizes. If
+you report several configurations of one app, give each its own `app_name`.
+
 Looking up artifacts needs the `actions: read` permission. If the workflow does
 not grant it, the lookup fails and the base is built.
 
@@ -293,6 +299,15 @@ inputs:
     description: 'Token to use for checkout actions (defaults to GITHUB_TOKEN)'
     required: false
     default: ''
+  build_command:
+    description: >-
+      Command for the builds this action runs itself (the head without
+      head_size_json, and the base when it has no recorded sizes). Pass the same
+      command as the caller's build, e.g.
+      `idf.py -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.board" build`,
+      so both sides of the delta are the same configuration.
+    required: false
+    default: 'idf.py build'
   head_size_json:
     description: >-
       Path, relative to the workspace, to the output of
